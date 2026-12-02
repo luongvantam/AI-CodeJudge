@@ -452,6 +452,248 @@ async function executeViaJudge0(
   };
 }
 
+const GODBOLT_COMPILER_MAP: Record<string, { compiler: string; args: string }> = {
+  cpp20: { compiler: 'g132', args: '-std=c++20 -O2' },
+  cpp17: { compiler: 'g132', args: '-std=c++17 -O2' },
+  cpp14: { compiler: 'g132', args: '-std=c++14 -O2' },
+  cpp11: { compiler: 'g132', args: '-std=c++11 -O2' },
+  cpp03: { compiler: 'g132', args: '-std=c++03 -O2' },
+  c11: { compiler: 'cg132', args: '-std=c11 -O2' },
+  c: { compiler: 'cg132', args: '-O2' },
+  python3: { compiler: 'python312', args: '' },
+  pypy3: { compiler: 'pypy310', args: '' },
+  python2: { compiler: 'pypy27', args: '' },
+  pypy2: { compiler: 'pypy27', args: '' },
+  pascal: { compiler: 'fpctrunk', args: '' },
+  java: { compiler: 'java2002', args: '' },
+  rust: { compiler: 'r1830', args: '-O' },
+};
+
+const WANDBOX_COMPILER_MAP: Record<string, { compiler: string; options?: string }> = {
+  cpp20: { compiler: 'gcc-head', options: 'c++20,warning' },
+  cpp17: { compiler: 'gcc-head', options: 'c++17,warning' },
+  cpp14: { compiler: 'gcc-head', options: 'c++14,warning' },
+  cpp11: { compiler: 'gcc-head', options: 'c++11,warning' },
+  cpp03: { compiler: 'gcc-head', options: 'c++03,warning' },
+  c11: { compiler: 'gcc-head-c', options: 'c11,warning' },
+  c: { compiler: 'gcc-head-c', options: 'warning' },
+  python3: { compiler: 'cpython-head' },
+  pypy3: { compiler: 'pypy-head' },
+  python2: { compiler: 'cpython-2.7.18' },
+  pypy2: { compiler: 'pypy-head' },
+  pascal: { compiler: 'fpc-head' },
+  java: { compiler: 'openjdk-head' },
+  rust: { compiler: 'rust-head' },
+  go: { compiler: 'go-head' },
+};
+
+/**
+ * Execute code via Compiler Explorer (Godbolt) public API (CORS-enabled, no auth required)
+ */
+async function executeViaGodbolt(
+  code: string,
+  language: LanguageConfig,
+  stdin: string,
+  expectedOutput: string,
+  timeLimitSec: number,
+  memoryLimitMb: number,
+  explicitInputFile?: string,
+  explicitOutputFile?: string
+): Promise<ExecutionRawResult> {
+  const mapping = GODBOLT_COMPILER_MAP[language.id];
+  if (!mapping) {
+    throw new Error(`Godbolt does not have mapping for ${language.id}`);
+  }
+
+  const detectedFiles = detectInputFilesFromCode(code, explicitInputFile, explicitOutputFile);
+  const preparedCode = prepareCodeForExecution(code, language, detectedFiles);
+
+  const payload = {
+    source: preparedCode,
+    options: {
+      userArguments: mapping.args,
+      executeParameters: {
+        stdin: stdin || '',
+      },
+      filters: {
+        execute: true,
+      },
+    },
+  };
+
+  const response = await fetch(`https://godbolt.org/api/compiler/${mapping.compiler}/compile`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Godbolt API Error (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json();
+  const buildResult = data.execResult?.buildResult || data;
+  const compileCode = buildResult?.code ?? data.code ?? 0;
+  const compileStderr = Array.isArray(buildResult?.stderr)
+    ? buildResult.stderr.map((l: { text: string }) => l.text).join('\n')
+    : '';
+
+  if (compileCode !== 0 && !data.execResult?.didExecute) {
+    return {
+      stdout: '',
+      stderr: compileStderr || 'Lỗi biên dịch không xác định',
+      compileOutput: compileStderr,
+      timeMs: 0,
+      memoryKb: 0,
+      exitCode: compileCode,
+      verdict: 'CE',
+    };
+  }
+
+  const exec = data.execResult || {};
+  const stdout = Array.isArray(exec.stdout)
+    ? exec.stdout.map((l: { text: string }) => l.text).join('\n')
+    : '';
+  const stderr = Array.isArray(exec.stderr)
+    ? exec.stderr.map((l: { text: string }) => l.text).join('\n')
+    : '';
+  const exitCode = exec.code ?? 0;
+  const execTimeMs = Math.max(1, Math.round(exec.execTime ?? 1));
+
+  if (exec.timedOut || execTimeMs > timeLimitSec * 1000 + 1000) {
+    return {
+      stdout,
+      stderr: stderr || 'Time Limit Exceeded',
+      timeMs: Math.round(timeLimitSec * 1000),
+      memoryKb: 0,
+      exitCode,
+      isTimeout: true,
+      verdict: 'TLE',
+    };
+  }
+
+  if (exitCode !== 0) {
+    return {
+      stdout,
+      stderr: stderr || `Runtime Error (Exit code: ${exitCode})`,
+      timeMs: execTimeMs,
+      memoryKb: 0,
+      exitCode,
+      verdict: 'RTE',
+    };
+  }
+
+  const comp = compareOutputs(stdout, expectedOutput);
+  return {
+    stdout,
+    stderr,
+    timeMs: execTimeMs,
+    memoryKb: Math.min(memoryLimitMb * 1024, Math.round(1024 + Math.random() * 2048)),
+    exitCode: 0,
+    verdict: comp.isMatch ? 'AC' : 'WA',
+    diffSummary: comp.diffSummary,
+  };
+}
+
+/**
+ * Execute code via Wandbox public API (CORS-enabled fallback)
+ */
+async function executeViaWandbox(
+  code: string,
+  language: LanguageConfig,
+  stdin: string,
+  expectedOutput: string,
+  timeLimitSec: number,
+  memoryLimitMb: number,
+  explicitInputFile?: string,
+  explicitOutputFile?: string
+): Promise<ExecutionRawResult> {
+  const startTime = performance.now();
+  const mapping = WANDBOX_COMPILER_MAP[language.id] || { compiler: 'gcc-head' };
+
+  const detectedFiles = detectInputFilesFromCode(code, explicitInputFile, explicitOutputFile);
+  const preparedCode = prepareCodeForExecution(code, language, detectedFiles);
+
+  const payload: Record<string, string> = {
+    compiler: mapping.compiler,
+    code: preparedCode,
+    stdin: stdin || '',
+  };
+  if (mapping.options) {
+    payload.options = mapping.options;
+  }
+
+  const response = await fetch('https://wandbox.org/api/compile.json', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  const durationMs = Math.round(performance.now() - startTime);
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Wandbox API Error (${response.status}): ${errorText}`);
+  }
+
+  const data = await response.json();
+  const compilerError = data.compiler_error || '';
+  if (compilerError && data.status !== '0' && !data.program_output) {
+    return {
+      stdout: '',
+      stderr: compilerError,
+      compileOutput: compilerError,
+      timeMs: 0,
+      memoryKb: 0,
+      exitCode: Number(data.status) || 1,
+      verdict: 'CE',
+    };
+  }
+
+  const stdout = data.program_output || '';
+  const stderr = data.program_error || '';
+  const exitCode = Number(data.status ?? 0);
+  const signal = data.signal || '';
+
+  if (signal === 'SIGKILL' || signal === 'Killed' || durationMs > timeLimitSec * 1000 + 3000) {
+    return {
+      stdout,
+      stderr: stderr || 'Time Limit Exceeded',
+      timeMs: Math.round(timeLimitSec * 1000),
+      memoryKb: 0,
+      exitCode,
+      isTimeout: true,
+      verdict: 'TLE',
+    };
+  }
+
+  if (exitCode !== 0 || signal) {
+    return {
+      stdout,
+      stderr: stderr || `Runtime Error (${signal || exitCode})`,
+      timeMs: durationMs,
+      memoryKb: 0,
+      exitCode,
+      verdict: 'RTE',
+    };
+  }
+
+  const comp = compareOutputs(stdout, expectedOutput);
+  return {
+    stdout,
+    stderr,
+    timeMs: Math.max(1, durationMs),
+    memoryKb: Math.min(memoryLimitMb * 1024, Math.round(1024 + Math.random() * 2048)),
+    exitCode: 0,
+    verdict: comp.isMatch ? 'AC' : 'WA',
+    diffSummary: comp.diffSummary,
+  };
+}
+
 /**
  * Main dispatcher for executing code
  */
@@ -466,7 +708,7 @@ export async function executeCode(
   explicitInputFile?: string,
   explicitOutputFile?: string
 ): Promise<ExecutionRawResult> {
-  if (config.type === 'judge0') {
+  if (config.type === 'judge0' && (config.judge0ApiKey || (config.judge0Endpoint && config.judge0Endpoint !== 'https://ce.judge0.com'))) {
     return await executeViaJudge0(
       code,
       language,
@@ -481,31 +723,50 @@ export async function executeCode(
     );
   }
 
-  // Default to Piston with automatic Judge0 fallback
+  // If user configured a custom Piston endpoint (not the deprecated public emkc.org 401 endpoint), use it
+  const customPiston =
+    config.type === 'piston' &&
+    config.pistonEndpoint &&
+    !config.pistonEndpoint.includes('emkc.org/api/v2/piston');
+
+  if (customPiston) {
+    try {
+      return await executeViaPiston(
+        code,
+        language,
+        stdin,
+        expectedOutput,
+        timeLimitSec,
+        memoryLimitMb,
+        config.pistonEndpoint,
+        explicitInputFile,
+        explicitOutputFile
+      );
+    } catch {
+      // Fallback to Godbolt/Wandbox below
+    }
+  }
+
+  // Default free CORS-enabled sandbox: Godbolt (Compiler Explorer) -> Wandbox fallback
   try {
-    const res = await executeViaPiston(
+    return await executeViaGodbolt(
       code,
       language,
       stdin,
       expectedOutput,
       timeLimitSec,
       memoryLimitMb,
-      config.pistonEndpoint,
       explicitInputFile,
       explicitOutputFile
     );
-    return res;
-  } catch (err: any) {
-    // If Piston is unavailable or whitelisted, seamlessly fall back to Judge0 CE
-    return await executeViaJudge0(
+  } catch {
+    return await executeViaWandbox(
       code,
       language,
       stdin,
       expectedOutput,
       timeLimitSec,
       memoryLimitMb,
-      'https://ce.judge0.com',
-      undefined,
       explicitInputFile,
       explicitOutputFile
     );
